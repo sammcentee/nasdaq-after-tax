@@ -22,9 +22,9 @@ The report checks the saved evidence against the study files. If inputs, code or
 
 ## Open or rebuild the Excel workbook
 
-Open the [Excel workbook](../excel/Nasdaq%20After%20Tax.xlsx?raw=true) to inspect the formulas. The workbook contains its own data. Excel calculates contributions, ETF lots and tax, and stock cash flows and tax.
+Open the Excel workbook. Choose one strategy from the list on **Summary**. Edit the blue cells on **Parameters** to see how the values change. The workbook stores its source data in Excel tables. [Download the Excel workbook](../excel/Nasdaq%20After%20Tax.xlsx?raw=true)
 
-The stock tabs use the trade totals, net lot proceeds and cost bases from the Python replay. A change to stock FX fees or spreads in Excel changes cash costs only. Run the Python replay to test new costs, funding or trade rules across the entire stock portfolio.
+ETF funding changes recalculate ETF purchases and later tax. Stock cases keep the recorded deposits, trades and lot matches. Stock FX fees or spreads change cash costs only. Run the Python replay to test new stock funding, costs or trade rules across the entire portfolio. **Matched comparisons** shows differences between the recorded stock cases under the selected tax and cash cost inputs.
 
 Use the saved study to rebuild and check the workbook.
 
@@ -34,7 +34,7 @@ python excel/build_workbook.py
 python excel/check_workbook.py
 ```
 
-For an independent formula check, run `python excel/check_workbook.py --recalculate-with /path/to/soffice`. This uses headless LibreOffice to recalculate a temporary copy.
+For an independent formula check, run `python excel/check_workbook.py --recalculate-with /path/to/soffice --check-scenario`. This uses headless LibreOffice to recalculate temporary copies with the saved and custom inputs.
 
 ## Replay the portfolios
 

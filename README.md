@@ -14,6 +14,8 @@
 
 Each strategy starts at €1,000 per month. The model adjusts contributions each September with Irish inflation. Final cash includes contributions and reflects the sale of all holdings, taxes and costs.
 
+The ETF uses issuer NAV converted at ECB exchange rates, with zero trade costs. The stock model charges a 0.15% fee on non-euro trades. All figures use nominal euros.
+
 | Strategy | Final cash |
 | :--- | ---: |
 | Hold the iShares Nasdaq-100 accumulating ETF (CNDX / SXRV) | €754,335 |
@@ -28,13 +30,13 @@ In December, the two strategies with gain checks look for profitable sales that 
 
 ## Inside the workbook
 
-Excel calculates contributions, ETF cash and tax, stock cash flows and annual tax, and matched strategy comparisons. The stock formulas use trades and lot matches from the Python replay.
+Choose one strategy on **Summary** and change the blue inputs on **Parameters**. The ETF recalculates its deposits, purchases, cash and tax. Stock results use the deposits, trades and lot matches from the Python replay. Stock inputs change cash costs and taxes on that record.
 
 ## Study assumptions
 
 The model uses fixed rates of 33% for capital gains on shares, 52.35% for share dividends and 38% for ETF gains. It applies the €1,270 annual exemption to eligible gains on shares. It also checks ETF gains for tax every eight years for each purchase.
 
-The direct portfolios can hold different shares and weights from the ETF. The results reflect those differences as well as taxes and costs. Historical prices, dividends and weights have gaps. [Matched comparisons](historical/results/latest/marginal_effects.csv)
+The direct portfolios can hold different shares and weights from the ETF. The results reflect those differences as well as taxes and costs. Historical prices, dividends and weights have gaps.
 
 ---
 
