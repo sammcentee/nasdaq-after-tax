@@ -20,6 +20,22 @@ python historical/run_tax_optimization_report.py
 
 The report checks the saved evidence against the study files. If inputs, code or results change, repeat the applicable checks before you rebuild the report.
 
+## Open or rebuild the Excel workbook
+
+Open the [Excel workbook](../excel/Nasdaq%20After%20Tax.xlsx?raw=true) to inspect the formulas. The workbook contains its own data. Excel calculates contributions, ETF lots and tax, and stock cash flows and tax.
+
+The stock tabs use the trade totals, net lot proceeds and cost bases from the Python replay. A change to stock FX fees or spreads in Excel changes cash costs only. Run the Python replay to test new costs, funding or trade rules across the entire stock portfolio.
+
+Use the saved study to rebuild and check the workbook.
+
+```bash
+python -m pip install XlsxWriter==3.3.5
+python excel/build_workbook.py
+python excel/check_workbook.py
+```
+
+For an independent formula check, run `python excel/check_workbook.py --recalculate-with /path/to/soffice`. This uses headless LibreOffice to recalculate a temporary copy.
+
 ## Replay the portfolios
 
 This command repeats the stock strategies, matched controls and ETF benchmark. It overwrites the main study outputs in `historical/results/latest/`.
