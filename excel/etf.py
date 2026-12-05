@@ -13,9 +13,22 @@ from math import isclose
 RATE = 0.38
 CASH = "'ETF Cash'!"
 LOTS = "'ETF Lots'!"
-RATE_CELL = f"{CASH}$B$5"
+RATE_NAME = "FundTaxRate"
 CASH_HEADER = 7
 LOTS_HEADER = 5
+CASH_COLUMNS = (
+    "Event date", "USD NAV", "USD per EUR", "FX date", "EUR NAV", "Contribution",
+    "Deemed tax", "Deposit used for tax", "Tax to fund", "FIFO sale proceeds",
+    "Tax on FIFO sales", "Unfunded tax", "Invested cash", "Units bought",
+    "Final proceeds", "Tax on final sale", "Final cash",
+)
+LOT_COLUMNS = (
+    "Event date", "Acquired", "Cost per unit", "EUR NAV", "Opening units",
+    "Opening credit per unit", "Anniversary (1 = yes)", "Deemed tax",
+    "Credit per unit", "Sale tax per unit", "Tax still to fund", "FIFO units sold",
+    "FIFO gross proceeds", "FIFO sale tax", "Tax left after sale", "Closing units",
+    "Final proceeds", "Final sale tax",
+)
 
 
 @dataclass
@@ -58,21 +71,26 @@ def _anniversaries(nav_days, acquisition_days):
     return schedule
 
 
-def _format_sheet(sheet, formats, title, notes, header_row, headers, widths, rate=None):
+def _format_sheet(sheet, formats, title, notes, header_row, widths):
     sheet.hide_gridlines(2)
     sheet.freeze_panes(header_row, 2)
     sheet.set_row(0, 29)
-    last_col = len(headers) - 1
+    last_col = len(widths) - 1
     sheet.merge_range(0, 0, 0, last_col, title, formats["title"])
     for row, note in enumerate(notes, start=1):
         sheet.merge_range(row, 0, row, last_col, note, formats["note"])
-    if rate is not None:
-        sheet.write_string(4, 0, "Fund tax rate", formats["text"])
-        sheet.write_number(4, 1, rate, formats["percent"])
     sheet.set_row(header_row - 1, 28)
-    sheet.write_row(header_row - 1, 0, headers, formats["header"])
     for col, width in enumerate(widths):
         sheet.set_column(col, col, width)
+
+
+def _add_table(sheet, formats, name, headers, header_row, last_row):
+    sheet.add_table(header_row - 1, 0, last_row - 1, len(headers) - 1, {
+        "name": name,
+        "autofilter": False,
+        "style": "Table Style Light 9",
+        "columns": [{"header": header, "header_format": formats["header"]} for header in headers],
+    })
 
 
 def _bill_for_lot(lot, price):
@@ -108,15 +126,16 @@ def _write_lot(sheet, formats, lot, row, cash_row, day, price, bill, due, first,
         (4, opening_ref, lot.units, "number"),
         (5, credit_ref, lot.credit, "money"),
         (7, f"IF(AND(G{row},E{row}>1E-12),"
-            f"MAX(0,MAX(0,D{row}*E{row}-C{row}*E{row})*{RATE_CELL}-F{row}*E{row}),0)",
+            f"MAX(0,MAX(0,D{row}*E{row}-C{row}*E{row})*{RATE_NAME}-F{row}*E{row}),0)",
          deemed_tax, "money"),
         (8, f"IF(E{row}>1E-12,F{row}+H{row}/E{row},F{row})", credit, "money"),
-        (9, f"MAX(0,D{row}-C{row})*{RATE_CELL}-I{row}", unit_tax, "money"),
+        (9, f"MAX(0,D{row}-C{row})*{RATE_NAME}-I{row}", unit_tax, "money"),
         (10, due_ref, due, "money"),
         (11, f"IF(OR(K{row}<=1E-8,E{row}<=1E-12),0,MIN(E{row},K{row}/(D{row}-J{row})))",
          sold, "number"),
-        (12, f"L{row}*D{row}", gross, "money"),
-        (13, f"L{row}*J{row}", sale_tax, "money"),
+        (12, "ETFLotSteps[[#This Row],[FIFO units sold]]*ETFLotSteps[[#This Row],[EUR NAV]]", gross, "money"),
+        (13, "ETFLotSteps[[#This Row],[FIFO units sold]]*ETFLotSteps[[#This Row],[Sale tax per unit]]",
+         sale_tax, "money"),
         (14, f"K{row}-L{row}*(D{row}-J{row})", next_due, "money"),
         (15, f"E{row}-L{row}", closing, "number"),
     )
@@ -129,7 +148,7 @@ def _write_lot(sheet, formats, lot, row, cash_row, day, price, bill, due, first,
         final_tax = max(0.0, final_gross - closing * lot.basis) * RATE - closing * credit
         sheet.write_formula(row - 1, 16, f"=P{row}*D{row}", formats["money"], final_gross)
         sheet.write_formula(
-            row - 1, 17, f"=MAX(0,Q{row}-P{row}*C{row})*{RATE_CELL}-P{row}*I{row}",
+            row - 1, 17, f"=MAX(0,Q{row}-P{row}*C{row})*{RATE_NAME}-P{row}*I{row}",
             formats["money"], final_tax,
         )
 
@@ -154,7 +173,7 @@ def _write_cash_day(
     sheet.write_number(row - 1, 2, fx_rate, formats["input_number"])
     sheet.write_datetime(row - 1, 3, fx_date, formats["input_date"])
     formulas = [
-        (4, f"B{row}/C{row}", price, "money"),
+        (4, "ETFCash[[#This Row],[USD NAV]]/ETFCash[[#This Row],[USD per EUR]]", price, "money"),
         (5, contrib_ref, amount, "money"),
         (6, lot_rows["H"], bill, "money"),
         (7, f"MIN(F{row},G{row})", used, "money"),
@@ -190,20 +209,15 @@ def write_etf(workbook, results, formats, contributions):
     _format_sheet(
         cash, formats, "ETF cash and tax",
         (
-            "The event calendar uses the saved issuer NAV dates. EUR NAV uses the issuer’s USD NAV and ECB rates.",
+            "EUR NAV uses the issuer’s USD NAV and ECB rates. NAV includes fund expenses and fund-level taxes.",
             "A same-day contribution pays deemed tax first. FIFO sales fund the balance and include tax on those sales.",
-            "Final liquidation replaces any same-day anniversary. NAV includes fund expenses and fund-level taxes.",
+            "Final liquidation replaces any same-day anniversary. Keep cash events in date order.",
         ),
         CASH_HEADER,
-        (
-            "Event date", "USD NAV", "USD per EUR", "FX date", "EUR NAV", "Contribution",
-            "Deemed tax", "Deposit used for tax", "Tax to fund", "FIFO sale proceeds",
-            "Tax on FIFO sales", "Unfunded tax", "Invested cash", "Units bought",
-            "Final proceeds", "Tax on final sale", "Final cash",
-        ),
         (14, 14, 14, 14, 14, 15, 15, 19, 15, 17, 18, 15, 15, 15, 17, 17, 17),
-        rate=RATE,
     )
+    cash.write_string(4, 0, "Fund tax rate", formats["text"])
+    cash.write_formula(4, 1, f"={RATE_NAME}", formats["percent"], RATE)
     _format_sheet(
         lot_sheet, formats, "ETF lots and FIFO sales",
         (
@@ -211,13 +225,6 @@ def write_etf(workbook, results, formats, contributions):
             "Each unit retains its original cost and prior deemed-disposal tax credit. Keep the dates and lots in row order.",
         ),
         LOTS_HEADER,
-        (
-            "Event date", "Acquired", "Cost per unit", "EUR NAV", "Opening units",
-            "Opening credit per unit", "Anniversary (1 = yes)", "Deemed tax",
-            "Credit per unit", "Sale tax per unit", "Tax still to fund", "FIFO units sold",
-            "FIFO gross proceeds", "FIFO sale tax", "Tax left after sale", "Closing units",
-            "Final proceeds", "Final sale tax",
-        ),
         (14, 14, 16, 14, 16, 20, 20, 16, 16, 17, 17, 17, 20, 16, 19, 16, 16, 16),
     )
     lots = []
@@ -252,9 +259,7 @@ def write_etf(workbook, results, formats, contributions):
                 lot_row += 1
             if due > 1e-6:
                 raise ValueError(f"Insufficient ETF assets to fund tax on {day}")
-            lot_sums = {
-                col: f"SUM({LOTS}{col}{first}:{col}{lot_row - 1})" for col in "HMNQR"
-            }
+            lot_sums = {col: f"SUM({LOTS}{col}{first}:{col}{lot_row - 1})" for col in "HMNQR"}
         invested, units = _write_cash_day(
             cash, formats, cash_row, day, price_input, contribution, bill,
             lot_sums, (gross, sale_tax, due, final_gross, final_tax), final,
@@ -266,16 +271,17 @@ def write_etf(workbook, results, formats, contributions):
         total_funding_tax += sale_tax
         total_invested += invested
 
+    _add_table(cash, formats, "ETFCash", CASH_COLUMNS, CASH_HEADER, cash_row)
+    _add_table(lot_sheet, formats, "ETFLotSteps", LOT_COLUMNS, LOTS_HEADER, lot_row - 1)
     total_row = cash_row + 2
     final_cash = final_gross - final_tax
     total_tax = total_dd + total_funding_tax + final_tax
-    cash.write_string(total_row - 1, 0, "Study totals", formats["header"])
-    for col, letter, value in (
-        (5, "F", total_contrib), (6, "G", total_dd), (10, "K", total_funding_tax),
-        (12, "M", total_invested),
+    cash.write_string(total_row - 1, 0, "Totals", formats["header"])
+    for col, value in (
+        (5, total_contrib), (6, total_dd), (10, total_funding_tax), (12, total_invested),
     ):
         cash.write_formula(
-            total_row - 1, col, f"=SUM({letter}{CASH_HEADER + 1}:{letter}{cash_row})",
+            total_row - 1, col, f"=SUM(ETFCash[{CASH_COLUMNS[col]}])",
             formats["money"], value,
         )
     cash.write_string(total_row, 0, "Total ETF tax", formats["header"])

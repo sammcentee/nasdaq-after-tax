@@ -54,6 +54,19 @@ def _months(ledger, currencies, config):
     return months
 
 
+def _share_total(metric, case, year=None):
+    criteria = f'(ShareCash[Case]="{case}")'
+    if year is not None:
+        criteria += (f"*(ShareCash[Month]>=DATE({year},1,1))"
+                     f"*(ShareCash[Month]<DATE({year + 1},1,1))")
+    return f"SUMPRODUCT({criteria}*ShareCash[{metric}])"
+
+
+def _row_ref(first, last=None):
+    columns = f"[{first}]:[{last}]" if last else f"[{first}]"
+    return f"ShareCash[[#This Row],{columns}]"
+
+
 def write_stock(workbook, results, formats, contributions):
     """Write cash flows for each policy and return cells for the other sheets."""
     ledgers = results / "ledgers"
@@ -67,33 +80,22 @@ def write_stock(workbook, results, formats, contributions):
     cash.set_column("B:B", 13)
     cash.set_column("C:T", 16)
     cash.write(0, 0, "Direct-share cash flows", formats["title"])
-    cash.write(1, 0, "Monthly totals use the recorded fills and receipts. Contributions follow their effective trade dates.", formats["note"])
-    cash.write(2, 0, "FX columns show trades in non-euro currencies. Corporate receipts include mergers, distributions and rights payments.", formats["note"])
-    cash.write(3, 0, "Keep the rows in date order within each case. The cash balance includes dividend tax and excludes CGT.", formats["note"])
+    cash.write(1, 0, "The cash flows use the study contributions, fills and receipts. Contributions follow their effective trade dates.", formats["note"])
+    cash.write(2, 0, "FX columns show trades in non-euro currencies. The cash balance includes dividend tax and excludes CGT.", formats["note"])
+    cash.write(3, 0, "FX fees and spread affect cash costs. CGT uses the recorded proceeds and cost bases.", formats["note"])
     headers = [
-        "Case", "Month", "Contributions", "EUR purchases", "FX purchases", "EUR sales",
+        "Case", "Month", "Study contributions", "EUR purchases", "FX purchases", "EUR sales",
         "FX sales", "Final EUR sales", "Final FX sales", "Corporate receipts", "Gross dividends",
         "Foreign withholding", "Irish dividend tax", "Total dividend tax", "Purchase costs",
         "Sale costs", "Total trade costs", "Net final sale proceeds", "Cash movement before CGT",
         "Cash to date before CGT",
     ]
     cash.set_row(4, 33)
-    cash.write_row(4, 0, headers, formats["header"])
     cash.freeze_panes(5, 2)
-
-    rates = workbook.add_worksheet("Share rates")
-    rates.hide_gridlines(2)
-    rates.set_column("A:A", 24)
-    rates.set_column("B:G", 19)
-    rates.write(0, 0, "Direct-share rates", formats["title"])
-    rates.write(1, 0, "Changes to FX fees or spreads affect cash costs only. Lot proceeds and cost bases use the original rates.", formats["note"])
-    rates.set_row(2, 32)
-    rates.write_row(2, 0, ["Case", "FX fee", "Half spread", "Income tax", "USC", "PRSI", "Foreign withholding"], formats["header"])
-    rates.freeze_panes(3, 1)
 
     case_metrics = {}
     row_index = 5
-    for rate_index, policy in enumerate(policies, start=3):
+    for policy in policies:
         key = policy["key"]
         saved = json.loads((ledgers / f"{key}_summary.json").read_text(encoding="utf-8"))
         config = saved["configuration"]
@@ -101,18 +103,11 @@ def write_stock(workbook, results, formats, contributions):
             config[name] for name in ("fx_fee", "half_spread", "dividend_income_tax",
                                       "dividend_usc", "dividend_prsi", "foreign_dividend_withholding")
         )
-        rates.write(rate_index, 0, key, formats["text"])
-        rates.write_row(rate_index, 1, [fx, spread, income, usc, prsi, withholding], formats["percent"])
-        rate_cells = {
-            name: f"'Share rates'!${column}${rate_index + 1}"
-            for name, column in zip(("fx", "spread", "income", "usc", "prsi", "withholding"), "BCDEFG")
-        }
         months = _months(ledgers / f"{key}_transactions.csv.gz", currencies, config)
         cumulative = total_costs = total_dividend_tax = total_gross = total_deposits = 0.0
-        first_row = row_index + 1
-        year_ranges = defaultdict(list)
+        yearly_dividends = defaultdict(float)
+        yearly_dividend_tax = defaultdict(float)
         for month, facts in sorted(months.items()):
-            excel_row = row_index + 1
             month_start = date.fromisoformat(f"{month}-01")
             linked = [contributions[scheduled] for scheduled in facts.deposits]
             deposit_formula = "+".join(ref for ref, _ in linked) or "0"
@@ -142,24 +137,29 @@ def write_stock(workbook, results, formats, contributions):
             cash.write_formula(row_index, 2, f"={deposit_formula}", formats["money"], deposits)
             cash.write_row(row_index, 3, [buy_eur, buy_fx, sale_eur, sale_fx, final_eur, final_fx,
                                          facts.corporate_cash, facts.gross_dividends], formats["input_money"])
-            n = excel_row
-            r = rate_cells
-            cumulative_formula = f"S{n}" if n == first_row else f"T{n - 1}+S{n}"
             formulas = [
-                (f"K{n}*{r['withholding']}", foreign_tax),
-                (f"K{n}*({r['income']}+{r['usc']}+{r['prsi']}-MIN({r['income']},{r['withholding']}))", irish_tax),
-                (f"SUM(L{n}:M{n})", dividend_tax),
-                (f"SUM(D{n}:E{n})*{r['spread']}+E{n}*{r['fx']}", purchase_costs),
-                (f"SUM(F{n}:I{n})*{r['spread']}+(G{n}+I{n})*{r['fx']}", sale_costs),
-                (f"SUM(O{n}:P{n})", trade_costs),
-                (f"SUM(H{n}:I{n})*(1-{r['spread']})-I{n}*{r['fx']}", net_final_sale),
-                (f"C{n}+SUM(F{n}:K{n})-SUM(D{n}:E{n})-N{n}-Q{n}", movement),
-                (cumulative_formula, cumulative),
+                (f"{_row_ref('Gross dividends')}*DividendWithholding", foreign_tax),
+                (f"{_row_ref('Gross dividends')}*(DividendIncomeTax+DividendUSC+DividendPRSI"
+                 "-MIN(DividendIncomeTax,DividendWithholding))", irish_tax),
+                (f"SUM({_row_ref('Foreign withholding', 'Irish dividend tax')})", dividend_tax),
+                (f"SUM({_row_ref('EUR purchases', 'FX purchases')})*ShareHalfSpread"
+                 f"+{_row_ref('FX purchases')}*ShareFXFee", purchase_costs),
+                (f"SUM({_row_ref('EUR sales', 'Final FX sales')})*ShareHalfSpread"
+                 f"+({_row_ref('FX sales')}+{_row_ref('Final FX sales')})*ShareFXFee", sale_costs),
+                (f"SUM({_row_ref('Purchase costs', 'Sale costs')})", trade_costs),
+                (f"SUM({_row_ref('Final EUR sales', 'Final FX sales')})*(1-ShareHalfSpread)"
+                 f"-{_row_ref('Final FX sales')}*ShareFXFee", net_final_sale),
+                (f"{_row_ref('Study contributions')}+SUM({_row_ref('EUR sales', 'Gross dividends')})"
+                 f"-SUM({_row_ref('EUR purchases', 'FX purchases')})"
+                 f"-{_row_ref('Total dividend tax')}-{_row_ref('Total trade costs')}", movement),
+                (f"SUMPRODUCT((ShareCash[Case]={_row_ref('Case')})*(ShareCash[Month]<={_row_ref('Month')})"
+                 "*ShareCash[Cash movement before CGT])", cumulative),
             ]
             for column, (formula, value) in enumerate(formulas, start=11):
                 cash.write_formula(row_index, column, f"={formula}", formats["money"], value)
 
-            year_ranges[month_start.year].append((n, facts.gross_dividends, dividend_tax))
+            yearly_dividends[month_start.year] += facts.gross_dividends
+            yearly_dividend_tax[month_start.year] += dividend_tax
             row_index += 1
 
         _check(cumulative, saved["final_cash"] + saved["total_cgt"], f"{key} cash before CGT")
@@ -169,17 +169,22 @@ def write_stock(workbook, results, formats, contributions):
         _check(total_deposits, saved["contributions"], f"{key} contributions")
 
         case_metrics[key] = {
-            "cash_before_cgt": (f"'Share cash'!T{row_index}", cumulative),
-            "costs": (f"SUM('Share cash'!Q{first_row}:Q{row_index})", total_costs),
-            "dividend_tax": (f"SUM('Share cash'!N{first_row}:N{row_index})", total_dividend_tax),
+            "cash_before_cgt": (_share_total("Cash movement before CGT", key), cumulative),
+            "costs": (_share_total("Total trade costs", key), total_costs),
+            "dividend_tax": (_share_total("Total dividend tax", key), total_dividend_tax),
             "annual_dividends": {
-                year: (f"SUM('Share cash'!K{rows[0][0]}:K{rows[-1][0]})", sum(item[1] for item in rows))
-                for year, rows in year_ranges.items()
+                year: (_share_total("Gross dividends", key, year), total)
+                for year, total in yearly_dividends.items()
             },
             "annual_dividend_taxes": {
-                year: (f"SUM('Share cash'!N{rows[0][0]}:N{rows[-1][0]})", sum(item[2] for item in rows))
-                for year, rows in year_ranges.items()
+                year: (_share_total("Total dividend tax", key, year), total)
+                for year, total in yearly_dividend_tax.items()
             },
         }
 
+    cash.add_table(4, 0, row_index - 1, len(headers) - 1, {
+        "name": "ShareCash",
+        "style": "Table Style Light 9",
+        "columns": [{"header": header, "header_format": formats["header"]} for header in headers],
+    })
     return case_metrics
