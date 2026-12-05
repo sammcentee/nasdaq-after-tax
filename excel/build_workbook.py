@@ -55,6 +55,8 @@ def make_formats(workbook):
         "editable_rate": {"num_format": "0.00%", "font_color": "#0054A6", "bg_color": "#EDF5FF"},
         "choice": {"font_color": "#0054A6", "bg_color": "#EDF5FF", "bold": True},
         "result": {"num_format": MONEY, "font_size": 20, "bold": True},
+        "cash_shortfall": {"num_format": '"Stock cash shortfall before CGT in "0" of the recorded months";"";""',
+                           "font_color": "#9B1717", "bold": True},
         "integer": {"num_format": "0"},
         "text": {},
     }
@@ -134,7 +136,7 @@ def write_parameters(workbook, sheet, formats, initial, base_month, base):
     sheet.write(17, 2, "Source value from the archived CPI table.", formats["note"])
 
 
-def write_contributions(sheet, formats):
+def write_contributions(sheet, cpi_sheet, formats):
     schedule = read_csv(RESULTS / "contribution_schedule.csv")
     cpi = {row["reference_month"]: row for row in read_csv(
         RESULTS.parent.parent / "inflation" / "irish_cpi.csv"
@@ -147,11 +149,19 @@ def write_contributions(sheet, formats):
     prepare_sheet(sheet, formats, "Monthly contributions", [
         "The September review uses the August Irish CPI published before the payment date.",
         "The ETF uses the contribution in column F. Stock cases use the amounts in column G from the saved trades.",
-        "The archived CSO figures are in historical/inflation/irish_cpi.csv.",
-    ], [22, 17, 15, 17, 12, 17, 20, 19, 17, 12], "#0071E3")
+        "See CPI data for the archived CSO figures.",
+    ], [22, 17, 15, 17, 12, 17, 20], "#0071E3")
     add_table(sheet, formats, "ContributionSchedule", headers, len(schedule) + 6)
-    add_table(sheet, formats, "CpiObservations", ["August CPI month", "Publication date", "CPI index"],
-              len(months) + 6, 7)
+    prepare_sheet(cpi_sheet, formats, "Irish CPI data", [
+        "Source figures from historical/inflation/irish_cpi.csv.",
+    ], [22, 20, 14], "#0071E3")
+    add_table(cpi_sheet, formats, "CpiObservations", ["August CPI month", "Publication date", "CPI index"],
+              len(months) + 6)
+    for row, month in enumerate(months, 7):
+        source = cpi[month]
+        cpi_sheet.write_string(row, 0, month, formats["text"])
+        cpi_sheet.write_datetime(row, 1, date.fromisoformat(source["cpi_published_date"]), formats["input_date"])
+        cpi_sheet.write_number(row, 2, float(source["cpi_index"]), formats["input_number"])
 
     refs, stock_refs = {}, {}
     for i, payment in enumerate(schedule):
@@ -173,7 +183,7 @@ def write_contributions(sheet, formats):
         stock_refs[payment["date"]] = (f"INDEX(ContributionSchedule[Study contribution],{find_payment})", saved_amount)
         sheet.write_datetime(row, 0, day, formats["input_date"])
         sheet.write_datetime(row, 1, review, formats["input_date"])
-        sheet.write_formula(row, 2, '=TEXT(DATE(YEAR(ContributionSchedule[[#This Row],[CPI review]]),8,1),"yyyy-mm")',
+        sheet.write_formula(row, 2, '=YEAR(ContributionSchedule[[#This Row],[CPI review]])&"-08"',
                             formats["text"], month)
         serial = (published - date(1899, 12, 30)).days
         find_cpi = "MATCH(ContributionSchedule[[#This Row],[CPI month]],CpiObservations[August CPI month],0)"
@@ -182,11 +192,6 @@ def write_contributions(sheet, formats):
         sheet.write_formula(row, 5, '=ROUND(InitialContribution*IF(IndexContributions="Yes",'
                             'ContributionSchedule[[#This Row],[CPI index]]/BaseCPI,1),2)', formats["money"], amount)
         sheet.write_number(row, 6, saved_amount, formats["input_money"])
-        if i < len(months):
-            source = cpi[months[i]]
-            sheet.write(row, 7, months[i], formats["text"])
-            sheet.write_datetime(row, 8, date.fromisoformat(source["cpi_published_date"]), formats["input_date"])
-            sheet.write_number(row, 9, float(source["cpi_index"]), formats["input_number"])
 
     total_row = 7 + len(refs)
     total = sum(value for _, value in refs.values())
@@ -288,13 +293,17 @@ def write_summary(workbook, sheet, formats, default):
         sheet.write_formula(row, 1, value if value.startswith("=") else f"={value}",
                             formats["result"] if row == 7 else formats["money"], default[column])
     sheet.write(17, 0, "The direct baseline keeps the recorded funding and trades.", formats["note"])
+    selected_case = f"INDEX(CaseOutcomes[Case],{selected_row})"
+    sheet.write_formula(18, 1, f"=SUMPRODUCT(--(ShareCash[Case]={selected_case}),"
+                        "--(ShareCash[Cash to date before CGT]<-0.005))", formats["cash_shortfall"], 0)
 
 
 def write_comparisons(sheet, formats, summaries):
     headers = ["Rule", "Comparison", "Control", "Variant", "Final cash change", "CGT reduction",
                "Value of extra exemption used", "Extra trade costs"]
     prepare_sheet(sheet, formats, "Matched comparisons", [
-        "Each pair changes one rule in the Python replay. A positive CGT reduction means the variant pays less CGT.",
+        "Each pair uses two Python replays with one rule changed. The replays supply the trades for each case.",
+        "Parameter edits use those same trades. A positive CGT reduction means the variant pays less CGT.",
         "Final cash can change with holdings, prices, taxes and costs. The exemption column shows its modeled CGT value.",
     ], [27, 49, 26, 23, 18, 18, 22, 18], "#0071E3")
     matched = read_csv(RESULTS / "marginal_effects.csv")
@@ -355,10 +364,11 @@ def main():
             summary = workbook.add_worksheet("Summary")
             parameters = workbook.add_worksheet("Parameters")
             schedule = workbook.add_worksheet("Contributions")
+            cpi_sheet = workbook.add_worksheet("CPI data")
             comparisons = workbook.add_worksheet("Matched comparisons")
             outcomes = workbook.add_worksheet("Outcomes")
             formats = make_formats(workbook)
-            payments, stock_payments, etf_total, stock_total, cpi = write_contributions(schedule, formats)
+            payments, stock_payments, etf_total, stock_total, cpi = write_contributions(schedule, cpi_sheet, formats)
             write_parameters(workbook, parameters, formats, *cpi)
             etf = write_etf(workbook, RESULTS, formats, payments)
             stock = write_stock(workbook, RESULTS, formats, stock_payments)

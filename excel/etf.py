@@ -12,6 +12,7 @@ from math import isclose
 
 RATE = 0.38
 CASH = "'ETF Cash'!"
+LOTS = "'ETF Lots'!"
 RATE_NAME = "FundTaxRate"
 CASH_HEADER = 7
 LOTS_HEADER = 5
@@ -112,18 +113,16 @@ def _write_lot(sheet, formats, lot, row, cash_row, day, price, bill, due, first,
     closing = lot.units - sold
 
     previous = lot.previous_row
-    buy_index = lot.buy_row - CASH_HEADER
-    event_index = cash_row - CASH_HEADER
-    opening_ref = f"P{previous}" if previous else f"INDEX(ETFCash[Units bought],{buy_index})"
+    opening_ref = f"P{previous}" if previous else f"{CASH}N{lot.buy_row}"
     credit_ref = f"I{previous}" if previous else "0"
-    due_ref = f"INDEX(ETFCash[Tax to fund],{event_index})" if first else f"O{row - 1}"
+    due_ref = f"{CASH}I{cash_row}" if first else f"O{row - 1}"
 
     sheet.write_datetime(row - 1, 0, day, formats["date"])
     sheet.write_datetime(row - 1, 1, lot.acquired, formats["date"])
     sheet.write_number(row - 1, 6, int(is_anniversary), formats["integer"])
     formulas = (
-        (2, f"INDEX(ETFCash[EUR NAV],{buy_index})", lot.basis, "money"),
-        (3, f"INDEX(ETFCash[EUR NAV],{event_index})", price, "money"),
+        (2, f"{CASH}E{lot.buy_row}", lot.basis, "money"),
+        (3, f"{CASH}E{cash_row}", price, "money"),
         (4, opening_ref, lot.units, "number"),
         (5, credit_ref, lot.credit, "money"),
         (7, f"IF(AND(G{row},E{row}>1E-12),"
@@ -134,8 +133,9 @@ def _write_lot(sheet, formats, lot, row, cash_row, day, price, bill, due, first,
         (10, due_ref, due, "money"),
         (11, f"IF(OR(K{row}<=1E-8,E{row}<=1E-12),0,MIN(E{row},K{row}/(D{row}-J{row})))",
          sold, "number"),
-        (12, f"L{row}*D{row}", gross, "money"),
-        (13, f"L{row}*J{row}", sale_tax, "money"),
+        (12, "ETFLotSteps[[#This Row],[FIFO units sold]]*ETFLotSteps[[#This Row],[EUR NAV]]", gross, "money"),
+        (13, "ETFLotSteps[[#This Row],[FIFO units sold]]*ETFLotSteps[[#This Row],[Sale tax per unit]]",
+         sale_tax, "money"),
         (14, f"K{row}-L{row}*(D{row}-J{row})", next_due, "money"),
         (15, f"E{row}-L{row}", closing, "number"),
     )
@@ -259,11 +259,7 @@ def write_etf(workbook, results, formats, contributions):
                 lot_row += 1
             if due > 1e-6:
                 raise ValueError(f"Insufficient ETF assets to fund tax on {day}")
-            begin, end = first - LOTS_HEADER, lot_row - LOTS_HEADER - 1
-            lot_sums = {}
-            for col in "HMNQR":
-                values = f"ETFLotSteps[{LOT_COLUMNS[ord(col) - ord('A')]}]"
-                lot_sums[col] = f"SUM(INDEX({values},{begin}):INDEX({values},{end}))"
+            lot_sums = {col: f"SUM({LOTS}{col}{first}:{col}{lot_row - 1})" for col in "HMNQR"}
         invested, units = _write_cash_day(
             cash, formats, cash_row, day, price_input, contribution, bill,
             lot_sums, (gross, sale_tax, due, final_gross, final_tax), final,
@@ -280,7 +276,7 @@ def write_etf(workbook, results, formats, contributions):
     total_row = cash_row + 2
     final_cash = final_gross - final_tax
     total_tax = total_dd + total_funding_tax + final_tax
-    cash.write_string(total_row - 1, 0, "Study totals", formats["header"])
+    cash.write_string(total_row - 1, 0, "Totals", formats["header"])
     for col, value in (
         (5, total_contrib), (6, total_dd), (10, total_funding_tax), (12, total_invested),
     ):

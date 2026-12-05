@@ -1,8 +1,10 @@
 """Verify the workbook against the historical study, with optional Calc recalculation."""
 
 import argparse
+from collections import defaultdict
 import csv
 from datetime import date
+import gzip
 import json
 import math
 import os
@@ -10,6 +12,7 @@ from pathlib import Path
 import posixpath
 import re
 import subprocess
+import sys
 import tempfile
 from typing import NamedTuple
 from xml.etree import ElementTree as ET
@@ -223,12 +226,14 @@ def check_outcomes(cells):
     return len(expected)
 
 
-def check_summary(cells, outcomes, selection):
+def check_summary(cells, outcomes, selection, *, different_funding=False, shortfall_months=0):
     check_cell(cells, "B5", selection)
     rows = [address[1:] for address, cell in outcomes.items() if address.startswith("A") and cell.value == selection]
     require(len(rows) == 1, f"Expected one case named {selection!r}")
     for cell, column in SUMMARY_COLUMNS.items():
-        check_cell(cells, cell, outcomes[column + rows[0]].value, formula=True)
+        value = "Different funding" if cell == "B12" and different_funding else outcomes[column + rows[0]].value
+        check_cell(cells, cell, value, formula=True)
+    check_cell(cells, "B19", shortfall_months, formula=True)
 
 
 def check_parameters(cells):
@@ -390,42 +395,113 @@ def calc_copy(original, soffice, directory, changes=None):
     return recalculated
 
 
+def monthly_stock_inputs(case, fx, spread):
+    costs, gross_dividends = defaultdict(float), defaultdict(float)
+    original = case["configuration"]
+    # The recorded trade fee shows whether the replay charged FX or just the spread.
+    fx_threshold = original["half_spread"] + original["fx_fee"] / 2
+    with gzip.open(RESULTS / "ledgers" / f"{case['key']}_transactions.csv.gz", "rt", newline="") as source:
+        for event in csv.DictReader(source):
+            month = event["date"][:7]
+            if event["event"] == "dividend":
+                gross_dividends[month] += float(event["gross_eur"])
+            if event["event"] == "buy":
+                gross = float(event["cash_outlay_eur"]) - float(event["fees_eur"])
+            elif event["event"] == "sell" and event["reason"] != "cash_merger":
+                gross = float(event["gross_proceeds_eur"])
+            else:
+                continue
+            paid_fx = float(event["fees_eur"]) > gross * fx_threshold
+            costs[month] += gross * (spread + (fx if paid_fx else 0))
+    return costs, gross_dividends
+
+
+def count_stock_shortfalls(case, monthly_costs, monthly_dividend_tax):
+    with gzip.open(RESULTS / "ledgers" / f"{case}_daily.csv.gz", "rt", newline="") as source:
+        month_ends = {row["date"][:7]: row for row in csv.DictReader(source)}
+    costs_paid = tax_paid = 0.0
+    shortfalls = 0
+    for month, row in sorted(month_ends.items()):
+        costs_paid += monthly_costs.get(month, 0.0)
+        tax_paid += monthly_dividend_tax.get(month, 0.0)
+        # Restore the saved payments, then apply only the revised cash costs and dividend tax.
+        cash = math.fsum(float(row[key]) for key in (
+            "cash_eur", "cgt_paid_eur", "transaction_cost_eur", "dividend_tax_eur",
+        )) - costs_paid - tax_paid
+        shortfalls += cash < -0.005
+    return shortfalls
+
+
 def check_scenario(path, soffice, directory):
-    selection = "Hold direct shares and keep former index stocks"
-    monthly = 1100.0
-    share_rate = 0.20
-    changes = {"SelectedOutcome": selection, "InitialContribution": monthly, "IndexContributions": "No",
-               "FundTaxRate": 0, "ShareCGTRate": share_rate, "AnnualCGTExemption": 0}
-    scenario = calc_copy(path, soffice, directory, changes)
+    import pandas as pd
+
+    sys.path.insert(0, str(ROOT))
+    from historical.model.etf_backtest import replay
+    from historical.tax.irish_tax import settle_cgt_year, settle_us_dividend
+
+    monthly, fund_rate = 1100.0, 0.41
+    share_rate, exemption = 0.30, 2000.0
+    fx, spread = 0.005, 0.001
+    income_tax, usc, prsi, withholding = 0.34, 0.09, 0.07, 0.45
+    changes = {"InitialContribution": monthly, "IndexContributions": "No", "FundTaxRate": fund_rate,
+               "ShareCGTRate": share_rate, "AnnualCGTExemption": exemption, "ShareFXFee": fx,
+               "ShareHalfSpread": spread, "DividendIncomeTax": income_tax, "DividendUSC": usc,
+               "DividendPRSI": prsi, "DividendWithholding": withholding}
+    etf_selection = "Hold the accumulating ETF"
+    stock_selection = "Hold direct shares and keep former index stocks"
+    etf_directory = directory / "etf"
+    etf_directory.mkdir()
+    scenario = calc_copy(path, soffice, etf_directory, changes | {"SelectedOutcome": etf_selection})
     sheets, _, _ = read_workbook(scenario)
     outcomes = sheets["Outcomes"]
     schedule = csv_rows("contribution_schedule.csv")
     nav_path = RESULTS.parents[1] / "benchmark" / "issuer" / "cndx_nav_eur_2010-09-30_to_2026-09-30.csv"
-    with nav_path.open(encoding="utf-8", newline="") as source:
-        nav = {row["date"]: float(row["nav_eur"]) for row in csv.DictReader(source)}
-    etf_value = math.fsum(monthly / nav[row["date"]] for row in schedule) * nav[max(nav)]
-    check_cell(outcomes, "B8", etf_value, formula=True)
-    check_cell(outcomes, "C8", 0.0, formula=True)
-    check_cell(outcomes, "K8", monthly * len(schedule), formula=True)
+    nav = pd.read_csv(nav_path, usecols=["date", "nav_eur"], parse_dates=["date"], index_col="date")["nav_eur"]
+    etf, _, _ = replay(nav[nav.index.weekday < 5], tax_rate=fund_rate,
+                       contribution_amounts=(monthly,) * len(schedule))
+    for col, field in (("B", "final_cash"), ("C", "total_tax"), ("K", "contributions")):
+        check_cell(outcomes, col + "8", etf[field], formula=True)
+    check_summary(sheets["Summary"], outcomes, etf_selection, different_funding=True)
 
-    annual_gains = {}
-    for row in csv_rows("annual_tax_and_exemptions.csv"):
-        case = row["strategy"]
-        before_exemption = float(row["taxable_gain"]) + float(row["exemption_used"])
-        annual_gains[case] = annual_gains.get(case, 0) + before_exemption
+    tax_years = defaultdict(list)
+    for annual in csv_rows("annual_tax_and_exemptions.csv"):
+        tax_years[annual["strategy"]].append(annual)
     stock = {entry["key"]: entry for entry in json_result("ledgers/all_summaries.json")}
-    for address, cell in outcomes.items():
-        if not address.startswith("H") or cell.value not in stock:
-            continue
-        row = address[1:]
-        case = stock[cell.value]
-        cgt = annual_gains[cell.value] * share_rate
-        check_cell(outcomes, "B" + row, case["final_cash"] + case["total_cgt"] - cgt, formula=True)
-        check_cell(outcomes, "C" + row, case["total_dividend_tax"] + cgt, formula=True)
-        check_cell(outcomes, "I" + row, cgt, formula=True)
-        check_cell(outcomes, "K" + row, case["contributions"], formula=True)
-    check_summary(sheets["Summary"], outcomes, selection)
-    print("Scenario recalculation checked ETF funding, ETF and stock tax changes, and the selected outcome", flush=True)
+    outcome_rows = {cell.value: address[1:] for address, cell in outcomes.items() if address.startswith("H")}
+    shortfalls = 0
+    for key, case in stock.items():
+        monthly_costs, gross_dividends = monthly_stock_inputs(case, fx, spread)
+        monthly_dividend_tax = {
+            month: settle_us_dividend(gross, income_tax, usc, prsi, withholding).total_tax
+            for month, gross in gross_dividends.items()
+        }
+        costs = math.fsum(monthly_costs.values())
+        dividend_tax = math.fsum(monthly_dividend_tax.values())
+        carried = cgt = sheltered = 0.0
+        case_exemption = exemption if case["configuration"]["cgt_exemption"] else 0.0
+        for year in sorted(tax_years[key], key=lambda annual: int(annual["year"])):
+            settled = settle_cgt_year(float(year["gains_eur"]), float(year["losses_eur"]), carried,
+                                      share_rate, case_exemption)
+            carried = settled.loss_carry_forward
+            cgt += settled.tax_due
+            sheltered += settled.exemption_used * share_rate
+        final_cash = (case["final_cash"] + case["total_tax"] + case["transaction_costs"]
+                      - cgt - dividend_tax - costs)
+        row = outcome_rows[key]
+        for col, value in zip("BCDIJKL", (final_cash, cgt + dividend_tax, costs, cgt, dividend_tax,
+                                             case["contributions"], sheltered), strict=True):
+            check_cell(outcomes, col + row, value, formula=True)
+        if key == "baseline":
+            shortfalls = count_stock_shortfalls(key, monthly_costs, monthly_dividend_tax)
+
+    require(shortfalls > 0, "Scenario must produce a stock cash shortfall")
+    stock_directory = directory / "stock"
+    stock_directory.mkdir()
+    scenario = calc_copy(path, soffice, stock_directory, changes | {"SelectedOutcome": stock_selection})
+    sheets, _, _ = read_workbook(scenario)
+    check_summary(sheets["Summary"], outcomes, stock_selection, shortfall_months=shortfalls)
+    print("Scenario recalculation checked ETF funding and tax, stock costs and taxes, and both Summary warnings",
+          flush=True)
 
 
 def main():
@@ -433,7 +509,7 @@ def main():
     parser.add_argument("workbook", nargs="?", type=Path, default=WORKBOOK)
     parser.add_argument("--recalculate-with", metavar="SOFFICE",
                         help="Path to LibreOffice soffice for a headless recalculation check")
-    parser.add_argument("--check-scenario", action="store_true", help="Also recalculate one edited scenario")
+    parser.add_argument("--check-scenario", action="store_true", help="Also recalculate the edited ETF and stock views")
     options = parser.parse_args()
     if options.check_scenario and not options.recalculate_with:
         parser.error("--check-scenario requires --recalculate-with")

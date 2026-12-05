@@ -26,6 +26,8 @@ Open the Excel workbook. Choose one strategy from the list on **Summary**. Edit 
 
 ETF funding changes recalculate ETF purchases and later tax. Stock cases keep the recorded deposits, trades and lot matches. Stock FX fees or spreads change cash costs only. Run the Python replay to test new stock funding, costs or trade rules across the entire portfolio. **Matched comparisons** shows differences between the recorded stock cases under the selected tax and cash cost inputs.
 
+If the selected stock case ends a month short of cash before CGT, **Summary** shows how many months have a shortfall. Those results use the recorded trades and apply zero interest to the shortfall.
+
 Use the saved study to rebuild and check the workbook.
 
 ```bash
